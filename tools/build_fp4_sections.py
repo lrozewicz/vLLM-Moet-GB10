@@ -84,26 +84,35 @@ def sha256_tensor(t):
 
 
 class Shards:
-    """Leniwe uchwyty do shardow safetensors, z mapy wag."""
+    """Odczyt wag z shardow safetensors, z mapy wag.
+
+    Uchwyt safe_open otwieramy przy KAZDYM odczycie i od razu zamykamy.
+    safetensors 0.8 (ten w obrazie) trzyma w otwartym uchwycie kopie
+    kazdego wydanego tensora az do zamkniecia uchwytu: przy uchwytach
+    trzymanych przez caly bieg RssAnon rosl o ~24 MB na eksperta
+    (~6.9 GB na warstwe) i bieg po ~20 warstwach konczyl sie OOM
+    (issue #2). Otwarcie uchwytu jest tanie wobec dequantu eksperta.
+    """
 
     def __init__(self, model_dir):
         self.model_dir = model_dir
         with open(os.path.join(model_dir,
                                "model.safetensors.index.json")) as f:
             self.weight_map = json.load(f)["weight_map"]
-        self.handles = {}
 
     def get(self, key):
-        shard = self.weight_map[key]
-        h = self.handles.get(shard)
-        if h is None:
-            h = safe_open(os.path.join(self.model_dir, shard),
-                          framework="pt", device="cpu")
-            self.handles[shard] = h
-        return h.get_tensor(key)
+        path = os.path.join(self.model_dir, self.weight_map[key])
+        with safe_open(path, framework="pt", device="cpu") as h:
+            return h.get_tensor(key)
 
-    def close(self):
-        self.handles.clear()
+
+def rss_anon_gib():
+    """RssAnon procesu w GiB - tu widac wyciek po stronie hosta."""
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith("RssAnon:"):
+                return int(line.split()[1]) / 2**20
+    return float("nan")
 
 
 def layer_prefix(weight_map, layer):
@@ -175,7 +184,8 @@ def build_layer(planes, shards, layer, dev, n_experts, block_shape):
         if e and e % 64 == 0:
             free = torch.cuda.mem_get_info()[0] / 2**30
             print(f"    ekspert {e}/{n_experts}  {time.time() - t0:.0f}s  "
-                  f"wolne {free:.1f} GiB", flush=True)
+                  f"wolne {free:.1f} GiB  RssAnon {rss_anon_gib():.1f} GiB",
+                  flush=True)
     torch.cuda.empty_cache()
     print(f"  policzone w {time.time() - t0:.0f}s", flush=True)
     return out
@@ -286,7 +296,6 @@ def main():
                       f"w {time.time() - t:.0f}s", flush=True)
         del built
         torch.cuda.empty_cache()
-    shards.close()
     if failures:
         print(f"ROZJAZD na warstwach: {failures}", file=sys.stderr)
         return 1
